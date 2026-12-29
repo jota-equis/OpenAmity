@@ -1,13 +1,16 @@
 import asyncio
 import os
 import random
+import re
 import logging
 import threading
 import datetime
 from typing import Optional, Dict, Any, List, Tuple
+from urllib.parse import urlparse
 from PIL import Image
 
 from config import paths
+from core.url_security import URLSecurityError, validate_public_url
 
 logger = logging.getLogger("core.BrowserManager")
 
@@ -241,11 +244,12 @@ class BrowserManager:
     """
     _camoufox_download_lock = threading.Lock()
 
-    def __init__(self, orchestrator=None):
+    def __init__(self, orchestrator=None, allow_file_urls: bool = False):
         self.orchestrator = orchestrator
         self.agent_id = orchestrator.agent_id if orchestrator and hasattr(orchestrator, "agent_id") else "default"
         self.agent_name = orchestrator.agent_name if orchestrator and hasattr(orchestrator, "agent_name") else "Agent"
         self.settings_manager = orchestrator.settings_manager if orchestrator and hasattr(orchestrator, "settings_manager") else None
+        self.allow_file_urls = bool(allow_file_urls)
 
         self._lock = threading.RLock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -741,14 +745,57 @@ class BrowserManager:
     # Command Implementations
     # =========================================================================
 
-    def navigate(self, url: str, screenshot: bool = False) -> Any:
-        self._reset_idle_watchdog()
-        return self._run_async(self._navigate_async(url, screenshot))
+    def _is_file_url_allowed(self, allow_file_urls: Optional[bool] = None) -> bool:
+        if allow_file_urls is not None:
+            return bool(allow_file_urls)
+        return bool(self.allow_file_urls or self._get_setting("allow-file-urls", False))
 
-    async def _navigate_async(self, url: str, screenshot: bool = False) -> Any:
+    def _normalize_and_validate_navigation_url(
+        self, url: str, allow_file_urls: Optional[bool] = None
+    ) -> str:
+        if not isinstance(url, str) or not url.strip():
+            raise URLSecurityError("URL must be a non-empty string.")
+
+        cleaned = url.strip()
+        # Preserve explicit schemes (e.g. http://, https://, file://, data:, about:, javascript:),
+        # while prefixing bare hostnames (including host:port) with https://.
+        has_explicit_scheme = "://" in cleaned or (
+            bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", cleaned))
+            and not bool(re.match(r"^[a-zA-Z0-9.-]+:\d+(/|$)", cleaned))
+        )
+        if not has_explicit_scheme:
+            cleaned = "https://" + cleaned
+
+        parsed = urlparse(cleaned)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "file":
+            if not self._is_file_url_allowed(allow_file_urls):
+                raise URLSecurityError("Local 'file://' URLs are disallowed by default.")
+            return cleaned
+
+        validate_public_url(cleaned)
+        return cleaned
+
+    def navigate(
+        self, url: str, screenshot: bool = False, allow_file_urls: Optional[bool] = None
+    ) -> Any:
+        self._reset_idle_watchdog()
+        return self._run_async(
+            self._navigate_async(url, screenshot, allow_file_urls=allow_file_urls)
+        )
+
+    async def _navigate_async(
+        self, url: str, screenshot: bool = False, allow_file_urls: Optional[bool] = None
+    ) -> Any:
+        try:
+            url = self._normalize_and_validate_navigation_url(
+                url, allow_file_urls=allow_file_urls
+            )
+        except URLSecurityError as e:
+            logger.warning(f"BrowserManager blocked unsafe navigation URL '{url}': {e}")
+            return {"error": f"Navigation blocked: {e}", "url": url}
+
         await self._ensure_browser_async()
-        if not (url.startswith("http://") or url.startswith("https://") or url.startswith("file://") or url.startswith("about:") or url.startswith("data:")):
-            url = "https://" + url
 
         self._last_download_path = None
         try:
