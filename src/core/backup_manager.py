@@ -84,36 +84,239 @@ def format_bytes(b: float) -> str:
 
 
 
+def _is_strictly_within(base_dir: str, candidate: str) -> bool:
+    """Returns True if candidate is strictly contained inside base_dir using commonpath."""
+    try:
+        common = os.path.commonpath([base_dir, candidate])
+    except ValueError:
+        return False
+    return common == base_dir and candidate != base_dir
+
+
+def _has_symlink_component(base_dir: str, target_path: str) -> bool:
+    """Returns True if any path segment from base_dir (exclusive) through target_path (inclusive) is a symlink."""
+    rel = os.path.relpath(target_path, base_dir)
+    if rel in ("", "."):
+        return False
+    cur = base_dir
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def _safe_makedirs_under(base_dir: str, dir_path: str) -> None:
+    """
+    Creates dir_path segment by segment under base_dir, rejecting any symlink
+    component along the way and verifying realpath containment.
+    """
+    base_real = os.path.realpath(base_dir)
+    dir_abs = os.path.abspath(dir_path)
+    if dir_abs == base_real:
+        return
+    if not _is_strictly_within(base_real, dir_abs):
+        raise ValueError(f"Refusing to create directory outside base '{base_real}': {dir_path}")
+
+    rel = os.path.relpath(dir_abs, base_real)
+    cur = base_real
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise ValueError(f"Refusing to traverse symlink directory: {cur}")
+        if not os.path.exists(cur):
+            try:
+                os.mkdir(cur)
+            except FileExistsError:
+                pass
+        if os.path.islink(cur) or not os.path.isdir(cur):
+            raise ValueError(f"Refusing to use non-directory or symlink path: {cur}")
+
+    resolved_dir = os.path.realpath(dir_abs)
+    if resolved_dir != base_real and not _is_strictly_within(base_real, resolved_dir):
+        raise ValueError(f"Directory escaped base after creation: {dir_path}")
+
+
+def _open_file_no_symlink(file_path: str, mode: int = 0o644):
+    """Opens file_path for binary writing without following symlinks."""
+    if os.path.islink(file_path):
+        raise ValueError(f"Refusing to write through symlink: {file_path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(file_path, flags, mode)
+    try:
+        return os.fdopen(fd, "wb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _apply_safe_zip_permissions(file_obj: Any, file_path: str, external_attr: int) -> None:
+    """Applies masked POSIX rwx permissions (stripping setuid/setgid/sticky bits)."""
+    raw_mode = (external_attr >> 16) & 0xFFFF
+    safe_mode = raw_mode & 0o777
+    if not safe_mode:
+        return
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(file_obj.fileno(), safe_mode)
+        else:
+            if os.path.islink(file_path):
+                raise ValueError(f"Refusing to chmod symlink: {file_path}")
+            os.chmod(file_path, safe_mode)
+    except Exception as chmod_err:
+        logging.debug(f"BackupManager: Could not set permissions on {file_path}: {chmod_err}")
+
+
 def is_safe_external_backup_path(path: str) -> bool:
     """
     Validates that a path is safe for external backup target flagging or restoration.
-    The path MUST be within the user's home directory, cannot be the home directory itself,
-    cannot reside in root/system directories, and cannot match sensitive user dotfiles/directories.
+    The path MUST be strictly within the user's home directory after symlink resolution,
+    cannot contain symlink components between the home directory and the target,
+    cannot reside in root/system directories, and cannot contain hidden dotfile/dot-directory
+    components under the home directory.
     """
-    if not path:
+    if not path or not isinstance(path, str) or "\x00" in path:
         return False
 
-    abs_p = os.path.abspath(os.path.expanduser(path.strip()))
-    home_dir = os.path.abspath(os.path.expanduser("~"))
+    stripped = path.strip()
+    if not stripped:
+        return False
 
-    # Must be strictly within user's home directory
-    if abs_p == home_dir or not abs_p.startswith(home_dir + os.sep):
+    expanded = os.path.expanduser(stripped)
+    if not expanded:
+        return False
+
+    home_abs = os.path.abspath(os.path.expanduser("~"))
+    home_real = os.path.realpath(home_abs)
+    raw_abs = os.path.abspath(expanded)
+    real_p = os.path.realpath(expanded)
+
+    # Canonicalized target MUST be strictly within canonicalized user's home directory
+    if not _is_strictly_within(home_real, real_p):
+        return False
+
+    # Lexical target must also be strictly within home_abs or home_real
+    if _is_strictly_within(home_abs, raw_abs):
+        base_for_raw = home_abs
+    elif _is_strictly_within(home_real, raw_abs):
+        base_for_raw = home_real
+    else:
+        return False
+
+    # Reject any symlink component between home_dir and the target (including broken symlinks)
+    if _has_symlink_component(base_for_raw, raw_abs) or _has_symlink_component(home_real, real_p):
         return False
 
     # Disallow root and system directories
-    if abs_p in DISALLOWED_SYSTEM_DIRS:
-        return False
     for sys_dir in DISALLOWED_SYSTEM_DIRS:
-        if sys_dir != "/" and (abs_p == sys_dir or abs_p.startswith(sys_dir.rstrip(os.sep) + os.sep)):
+        sys_real = os.path.realpath(sys_dir) if sys_dir != "/" else "/"
+        if real_p == sys_real:
+            return False
+        if sys_real != "/" and _is_strictly_within(sys_real, real_p):
             return False
 
-    # Disallow sensitive user paths and dotfiles under the home directory
-    for pattern in DISALLOWED_SENSITIVE_HOME_ENTRIES:
-        sensitive_abs = os.path.abspath(os.path.join(home_dir, pattern))
-        if abs_p == sensitive_abs or abs_p.startswith(sensitive_abs + os.sep):
+    # Reject any hidden dotfiles or dot-directories under home_dir (e.g. .zshenv, .gitconfig, .ssh)
+    rel_real = os.path.relpath(real_p, home_real)
+    rel_raw = os.path.relpath(raw_abs, base_for_raw)
+    for rel_candidate in (rel_real, rel_raw):
+        parts = [p for p in rel_candidate.split(os.sep) if p]
+        if not parts or any(part.startswith(".") for part in parts):
             return False
 
     return True
+
+
+def _validate_external_manifest_and_members(
+    zf: zipfile.ZipFile,
+    archive_names: List[str],
+    settings_prefix: str
+) -> Optional[str]:
+    """
+    Validates _external_manifest.json and all _external_targets/ members in a backup zip
+    before any extraction occurs. Returns an error message string if invalid, or None if valid.
+    """
+    ext_manifest_member = None
+    ext_target_rel_names: List[str] = []
+
+    for name in archive_names:
+        if settings_prefix and name.startswith(settings_prefix):
+            rel_name = name[len(settings_prefix):]
+        else:
+            rel_name = name
+        if rel_name == "_external_manifest.json":
+            ext_manifest_member = name
+        elif rel_name.startswith("_external_targets/"):
+            ext_target_rel_names.append(rel_name)
+
+    if not ext_manifest_member and not ext_target_rel_names:
+        return None
+
+    if ext_target_rel_names and not ext_manifest_member:
+        return "Archive contains _external_targets/ entries without _external_manifest.json"
+
+    try:
+        with zf.open(ext_manifest_member) as mf:
+            ext_manifest = json.load(mf)
+    except Exception as exc:
+        return f"Invalid _external_manifest.json: {exc}"
+
+    if not isinstance(ext_manifest, dict) or not isinstance(ext_manifest.get("targets"), list):
+        return "Invalid _external_manifest.json structure: expected object with 'targets' list"
+
+    ext_target_map: Dict[str, Dict[str, Any]] = {}
+    for target in ext_manifest["targets"]:
+        if not isinstance(target, dict):
+            return "Invalid external target entry in _external_manifest.json"
+        prefix = str(target.get("archive_prefix", "")).replace("\\", "/").strip("/")
+        portable_dest = target.get("portable_path", "")
+        target_type = target.get("target_type", "file")
+
+        if not prefix or not prefix.startswith("_external_targets/") or ".." in prefix.split("/"):
+            return f"Unsafe external target archive_prefix: {prefix}"
+        if target_type not in ("file", "directory"):
+            return f"Unsupported external target_type: {target_type}"
+        if not isinstance(portable_dest, str) or not is_safe_external_backup_path(portable_dest):
+            return f"Unsafe external backup target path: {portable_dest}"
+
+        ext_target_map[prefix] = target
+
+    for rel_name in ext_target_rel_names:
+        matched_target = None
+        matched_prefix = None
+        for pfx, tgt in ext_target_map.items():
+            if rel_name == pfx or rel_name.startswith(pfx + "/"):
+                matched_target = tgt
+                matched_prefix = pfx
+                break
+
+        if not matched_target or not matched_prefix:
+            return f"Undeclared external target archive member: {rel_name}"
+
+        dest_base = from_portable_path(matched_target["portable_path"])
+        if not is_safe_external_backup_path(dest_base):
+            return f"Unsafe external backup destination: {matched_target['portable_path']}"
+
+        if matched_target.get("target_type", "file") == "directory":
+            if rel_name == matched_prefix:
+                return f"Invalid directory external target member: {rel_name}"
+            sub_rel = rel_name[len(matched_prefix) + 1:]
+            out_path = os.path.join(dest_base, sub_rel)
+            if not is_safe_external_backup_path(out_path):
+                return f"Unsafe external target member path: {rel_name}"
+            dest_base_real = os.path.realpath(dest_base)
+            out_real = os.path.realpath(out_path)
+            if out_real != dest_base_real and not _is_strictly_within(dest_base_real, out_real):
+                return f"External target member escapes destination: {rel_name}"
+
+    return None
 
 
 def to_portable_path(path: str) -> str:
@@ -212,14 +415,18 @@ def sync_and_clean_backup_targets(
         act = (action or "add").strip().lower()
 
         candidate_abs = None
+        candidate_raw = None
         candidate_portable = None
         if candidate_path:
             c_strip = candidate_path.strip()
-            if not os.path.isabs(os.path.expanduser(c_strip)):
+            c_expanded = os.path.expanduser(c_strip)
+            if not os.path.isabs(c_expanded):
                 # Relative path resolved against ~/Documents (standard agent workdir)
-                candidate_abs = os.path.abspath(os.path.join(os.path.expanduser("~/Documents"), c_strip))
+                candidate_raw = os.path.join(os.path.expanduser("~/Documents"), c_strip)
+                candidate_abs = os.path.abspath(candidate_raw)
             else:
-                candidate_abs = os.path.abspath(os.path.expanduser(c_strip))
+                candidate_raw = c_expanded
+                candidate_abs = os.path.abspath(c_expanded)
             candidate_portable = to_portable_path(candidate_abs)
 
         success = True
@@ -248,7 +455,9 @@ def sync_and_clean_backup_targets(
                 return False, "Error: Missing required path parameter for action='add'.", [], existing
 
             is_inside_agent_dir = (candidate_abs == agent_data_dir or candidate_abs.startswith(agent_data_dir + os.sep))
-            if not is_inside_agent_dir and not is_safe_external_backup_path(candidate_abs):
+            if not is_inside_agent_dir and not (
+                is_safe_external_backup_path(candidate_raw) and is_safe_external_backup_path(candidate_abs)
+            ):
                 msg = f"Cannot flag '{candidate_path}': Path is protected or unsafe."
                 success = False
             elif not os.path.exists(candidate_abs):
@@ -734,6 +943,9 @@ def _create_agent_backup_from_source(
             raise InterruptedError("Backup cancelled by request.")
 
         t_path = from_portable_path(target["path"])
+        if not is_safe_external_backup_path(t_path):
+            logging.warning(f"BackupManager: Skipping unsafe external backup target '{target['path']}'")
+            continue
         t_type = target.get("type", "file")
         archive_prefix = f"_external_targets/target_{idx}"
         manifest_entry = {
@@ -744,7 +956,7 @@ def _create_agent_backup_from_source(
         }
 
         if t_type == "file":
-            if os.path.isfile(t_path):
+            if os.path.isfile(t_path) and not os.path.islink(t_path):
                 basename = os.path.basename(t_path)
                 manifest_entry["basename"] = basename
                 arcname = f"{archive_prefix}/{basename}"
@@ -753,19 +965,24 @@ def _create_agent_backup_from_source(
             else:
                 logging.warning(f"BackupManager: Flagged file '{t_path}' does not exist during backup, skipping.")
         elif t_type == "directory":
-            if os.path.isdir(t_path):
+            if os.path.isdir(t_path) and not os.path.islink(t_path):
                 manifest_entry["dir_name"] = os.path.basename(t_path.rstrip("/\\"))
                 for root, dirs, files in os.walk(t_path):
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("Backup cancelled by request.")
-                    dirs[:] = [d for d in dirs if d not in EXCLUDED_EXTERNAL_DIR_NAMES]
+                    dirs[:] = [
+                        d for d in dirs
+                        if d not in EXCLUDED_EXTERNAL_DIR_NAMES
+                        and not d.startswith(".")
+                        and not os.path.islink(os.path.join(root, d))
+                    ]
                     for f in files:
-                        if f in EXCLUDED_FILE_NAMES:
+                        if f in EXCLUDED_FILE_NAMES or f.startswith("."):
                             continue
                         fpath = os.path.join(root, f)
-                        if os.path.islink(fpath) and not os.path.exists(fpath):
+                        if os.path.islink(fpath):
                             continue
-                        rel = os.path.relpath(fpath, t_path)
+                        rel = os.path.relpath(fpath, t_path).replace("\\", "/")
                         arcname = f"{archive_prefix}/{rel}"
                         eligible_external_files.append((fpath, arcname))
                 external_manifest["targets"].append(manifest_entry)
@@ -844,7 +1061,9 @@ def _create_agent_backup_from_source(
 
             # Write external manifest if targets exist
             if external_manifest["targets"]:
-                zip_file.writestr("_external_manifest.json", json.dumps(external_manifest, indent=2))
+                ext_manifest_bytes = json.dumps(external_manifest, indent=2).encode("utf-8")
+                zip_file.writestr("_external_manifest.json", ext_manifest_bytes)
+                file_hashes["_external_manifest.json"] = hashlib.sha256(ext_manifest_bytes).hexdigest()
                 if progress_callback:
                     progress_callback("_external_manifest.json", cur_file_idx, total_files)
                 cur_file_idx += 1
@@ -1203,59 +1422,58 @@ def restore_agent_backup(
                             matched_prefix = pfx
                             break
 
-                    if not matched_target:
-                        logging.warning(f"BackupManager: Unknown external target archive path {member.filename}")
-                        continue
+                    if not matched_target or not matched_prefix:
+                        raise ValueError(f"Unknown external target archive path: {member.filename}")
 
                     portable_dest = matched_target.get("portable_path", "")
-                    dest_base = os.path.abspath(from_portable_path(portable_dest))
+                    if not is_safe_external_backup_path(portable_dest):
+                        raise ValueError(f"Disallowed or unsafe external target path: {portable_dest}")
+
+                    dest_base = os.path.realpath(from_portable_path(portable_dest))
+                    if not is_safe_external_backup_path(dest_base):
+                        raise ValueError(f"Disallowed or unsafe resolved external destination: {dest_base}")
+
                     target_type = matched_target.get("target_type", "file")
 
                     if target_type == "directory":
+                        if rel_name == matched_prefix:
+                            raise ValueError(f"Invalid directory external target member: {member.filename}")
                         sub_rel = rel_name[len(matched_prefix) + 1:]
-                        out_path = os.path.abspath(os.path.join(dest_base, sub_rel))
-                        # Prevent Zip Slip / escaping dest_base
-                        if not (out_path == dest_base or out_path.startswith(dest_base + os.sep)):
-                            logging.warning(f"BackupManager: Skipping unsafe path {member.filename} escaping {dest_base}")
-                            continue
+                        raw_out_path = os.path.join(dest_base, sub_rel)
+                        if not is_safe_external_backup_path(raw_out_path):
+                            raise ValueError(f"Disallowed or unsafe external target path: {raw_out_path}")
+                        out_path = os.path.realpath(raw_out_path)
+                        # Prevent Zip Slip / symlink escaping dest_base
+                        if out_path != dest_base and not _is_strictly_within(dest_base, out_path):
+                            raise ValueError(f"Unsafe path {member.filename} escaping {dest_base}")
                     else:  # file
                         out_path = dest_base
 
-                    # Prevent writing to disallowed system directories and sensitive user paths
+                    # Re-validate after symlink resolution before creating directories or writing
                     if not is_safe_external_backup_path(out_path):
-                        logging.warning(f"BackupManager: Skipping restoration to disallowed or unsafe path: {out_path}")
-                        continue
+                        raise ValueError(f"Refusing restoration to disallowed or unsafe path: {out_path}")
 
-                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                    with zip_file.open(member) as src, open(out_path, "wb") as dst:
+                    home_real = os.path.realpath(os.path.expanduser("~"))
+                    _safe_makedirs_under(home_real, os.path.dirname(out_path))
+
+                    if not is_safe_external_backup_path(out_path):
+                        raise ValueError(f"Refusing restoration to disallowed or unsafe path: {out_path}")
+
+                    with zip_file.open(member) as src, _open_file_no_symlink(out_path) as dst:
                         shutil.copyfileobj(src, dst)
-
-                    attr = (member.external_attr >> 16) & 0xFFFF
-                    if attr:
-                        try:
-                            os.chmod(out_path, attr)
-                        except Exception as chmod_err:
-                            logging.debug(f"BackupManager: Could not set permissions on {out_path}: {chmod_err}")
+                        _apply_safe_zip_permissions(dst, out_path, member.external_attr)
                     continue
 
                 # Ensure safe target path for internal state files inside staging_dir
-                out_path = os.path.abspath(os.path.join(staging_dir, rel_name))
-                abs_staging = os.path.abspath(staging_dir)
-                if not (out_path == abs_staging or out_path.startswith(abs_staging + os.sep)):
-                    logging.warning(f"BackupManager: Skipping unsafe archive path {member.filename}")
-                    continue
+                abs_staging = os.path.realpath(staging_dir)
+                out_path = os.path.abspath(os.path.join(abs_staging, rel_name))
+                if not _is_strictly_within(abs_staging, out_path):
+                    raise ValueError(f"Unsafe archive path escaping staging directory: {member.filename}")
 
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                with zip_file.open(member) as src, open(out_path, "wb") as dst:
+                _safe_makedirs_under(abs_staging, os.path.dirname(out_path))
+                with zip_file.open(member) as src, _open_file_no_symlink(out_path) as dst:
                     shutil.copyfileobj(src, dst)
-
-                # Restore POSIX file permissions if available in member external_attr
-                attr = (member.external_attr >> 16) & 0xFFFF
-                if attr:
-                    try:
-                        os.chmod(out_path, attr)
-                    except Exception as chmod_err:
-                        logging.debug(f"BackupManager: Could not set permissions on {out_path}: {chmod_err}")
+                    _apply_safe_zip_permissions(dst, out_path, member.external_attr)
 
         # Ensure .env exists in staging
         env_path = os.path.join(staging_dir, ".env")
@@ -1340,6 +1558,20 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                 if not item.is_dir(): archive_names.append(name)
             if len(archive_names) != len(set(archive_names)):
                 return {"valid": False, "error": "Duplicate archive members"}
+
+            # Validate external target manifest and portable_path safety BEFORE extraction starts
+            settings_prefix = ""
+            for name in archive_names:
+                if name == "settings.json":
+                    settings_prefix = ""
+                    break
+                if name.endswith("/settings.json"):
+                    settings_prefix = name[:-len("settings.json")]
+                    break
+            ext_err = _validate_external_manifest_and_members(zf, archive_names, settings_prefix)
+            if ext_err:
+                return {"valid": False, "error": ext_err}
+
             zf.extractall(extract_dir)
 
         # Check for top-level folder wrapper if present
@@ -1411,11 +1643,11 @@ def verify_snapshot_restore(backup_path: str, target_dir: Optional[str] = None) 
                         return {"valid": False, "error": "Invalid agent UID in settings.json"}
                     wrapper = os.path.relpath(actual_root, extract_dir)
                     prefix = "" if wrapper == "." else wrapper.replace(os.sep, "/") + "/"
-                    actual_files = {name[len(prefix):] for name in archive_names
-                                    if name.startswith(prefix) and name[len(prefix):] not in
-                                    ("_snapshot_manifest.json", "_external_manifest.json") and
-                                    not name[len(prefix):].startswith("_external_targets/")}
-                    if actual_files != {name for name in file_hashes if not name.startswith("_external_targets/")}:
+                    actual_files = {
+                        name[len(prefix):] for name in archive_names
+                        if name.startswith(prefix) and name[len(prefix):] != "_snapshot_manifest.json"
+                    }
+                    if actual_files != set(file_hashes.keys()):
                         return {"valid": False, "error": "Archive contents differ from manifest inventory"}
                 missing_required = []
                 for req_item in required_inventory:
