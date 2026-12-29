@@ -1,5 +1,9 @@
 import os
 import base64
+import hashlib
+import hmac
+import html
+import secrets
 import time
 import logging
 import urllib.parse
@@ -85,10 +89,18 @@ class OAuth2TokenManager:
                 return False, err_msg
 
 
+class OAuthCallbackServer(HTTPServer):
+    """Loopback HTTPServer storing per-flow OAuth2 state and callback results."""
+
+    def __init__(self, server_address, RequestHandlerClass, expected_state: str):
+        self.expected_state: str = expected_state
+        self.oauth_code: Optional[str] = None
+        self.oauth_error: Optional[str] = None
+        super().__init__(server_address, RequestHandlerClass)
+
+
 class OAuthCallbackHandler(BaseHTTPRequestHandler):
     """Local HTTP request handler to capture OAuth2 authorization code callback."""
-    code: Optional[str] = None
-    error: Optional[str] = None
 
     def log_message(self, format, *args):
         # Suppress standard HTTP server access logs
@@ -96,14 +108,48 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path != "/callback":
+            self.send_response(404)
+            self.end_headers()
+            return
 
-        if "code" in params:
-            OAuthCallbackHandler.code = params["code"][0]
+        params = urllib.parse.parse_qs(parsed.query)
+        expected_state = getattr(self.server, "expected_state", None)
+        received_state = params.get("state", [None])[0]
+
+        if (
+            not expected_state
+            or not received_state
+            or not hmac.compare_digest(
+                received_state.encode("utf-8"),
+                expected_state.encode("utf-8"),
+            )
+        ):
+            self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            body = """
+            <!DOCTYPE html>
+            <html>
+            <head><title>Open Amity - Invalid OAuth State</title></head>
+            <body style="font-family: sans-serif; text-align: center; padding: 50px; background: #1e1e1e; color: #fff;">
+                <h2 style="color: #F44336;">Invalid Authentication Request</h2>
+                <p>Missing or mismatched OAuth state parameter.</p>
+            </body>
+            </html>
+            """
+            self.wfile.write(body.encode("utf-8"))
+            return
+
+        code_values = params.get("code")
+        error_values = params.get("error")
+
+        if code_values and code_values[0]:
+            self.server.oauth_code = code_values[0]
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            html = """
+            body = """
             <!DOCTYPE html>
             <html>
             <head><title>Open Amity - Authorization Successful</title></head>
@@ -113,26 +159,27 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
             </body>
             </html>
             """
-            self.wfile.write(html.encode("utf-8"))
-        elif "error" in params:
-            OAuthCallbackHandler.error = params["error"][0]
+            self.wfile.write(body.encode("utf-8"))
+        elif error_values and error_values[0]:
+            err = error_values[0]
+            self.server.oauth_error = err
             self.send_response(400)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            err = params['error'][0]
-            html = f"""
+            escaped_err = html.escape(err)
+            body = f"""
             <!DOCTYPE html>
             <html>
             <head><title>Open Amity - Authorization Failed</title></head>
             <body style="font-family: sans-serif; text-align: center; padding: 50px; background: #1e1e1e; color: #fff;">
                 <h2 style="color: #F44336;">Authentication Failed</h2>
-                <p>Error: {err}</p>
+                <p>Error: {escaped_err}</p>
             </body>
             </html>
             """
-            self.wfile.write(html.encode("utf-8"))
+            self.wfile.write(body.encode("utf-8"))
         else:
-            self.send_response(404)
+            self.send_response(400)
             self.end_headers()
 
 
@@ -141,7 +188,8 @@ def exchange_authorization_code(
     client_secret: str,
     code: str,
     redirect_uri: str = "http://localhost:8080/callback",
-    token_uri: str = DEFAULT_GOOGLE_TOKEN_URI
+    token_uri: str = DEFAULT_GOOGLE_TOKEN_URI,
+    code_verifier: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Exchanges an OAuth2 authorization code for access and refresh tokens.
@@ -164,6 +212,8 @@ def exchange_authorization_code(
             "redirect_uri": redirect_uri,
             "grant_type": "authorization_code"
         }
+        if code_verifier:
+            token_payload["code_verifier"] = code_verifier
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         resp = requests.post(token_uri, data=token_payload, headers=headers, timeout=15)
         
@@ -198,22 +248,31 @@ def execute_desktop_oauth_flow(
         return False, {"error": "Client ID and Client Secret are required for OAuth2 flow."}
 
     scopes = scopes or DEFAULT_EMAIL_SCOPES
-    redirect_uri = f"http://localhost:{port}/callback"
+    state = secrets.token_urlsafe(32)
+    code_verifier = secrets.token_urlsafe(64)
+    code_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
 
-    OAuthCallbackHandler.code = None
-    OAuthCallbackHandler.error = None
-
-    server = None
-    for bind_host in ["127.0.0.1", "localhost", "0.0.0.0"]:
+    server: Optional[OAuthCallbackServer] = None
+    for bind_host in ("127.0.0.1", "localhost"):
         try:
-            server = HTTPServer((bind_host, port), OAuthCallbackHandler)
+            server = OAuthCallbackServer(
+                (bind_host, port),
+                OAuthCallbackHandler,
+                expected_state=state,
+            )
             server.timeout = 2.0
             break
         except Exception:
             continue
 
     if not server:
-        return False, {"error": f"Failed to bind local OAuth callback server on port {port}."}
+        return False, {"error": f"Failed to bind local loopback OAuth callback server on port {port}."}
+
+    redirect_uri = f"http://localhost:{server.server_port}/callback"
 
     params = {
         "client_id": client_id.strip(),
@@ -221,34 +280,44 @@ def execute_desktop_oauth_flow(
         "response_type": "code",
         "scope": " ".join(scopes),
         "access_type": "offline",
-        "prompt": "consent"
+        "prompt": "consent",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
     }
     auth_url = f"{auth_uri}?{urllib.parse.urlencode(params)}"
 
     logger.info(f"Launching browser for OAuth2 authorization: {auth_url}")
-    webbrowser.open(auth_url)
-
-    start_time = time.time()
-    while time.time() - start_time < timeout_seconds:
-        server.handle_request()
-        if OAuthCallbackHandler.code or OAuthCallbackHandler.error:
-            break
 
     try:
-        server.server_close()
-    except Exception:
-        pass
+        webbrowser.open(auth_url)
 
-    if OAuthCallbackHandler.error:
-        return False, {"error": f"OAuth authorization denied: {OAuthCallbackHandler.error}"}
+        start_time = time.time()
+        while True:
+            remaining = timeout_seconds - (time.time() - start_time)
+            if remaining <= 0:
+                break
+            server.timeout = min(2.0, remaining)
+            server.handle_request()
+            if server.oauth_code or server.oauth_error:
+                break
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
 
-    if not OAuthCallbackHandler.code:
+    if server.oauth_error:
+        return False, {"error": f"OAuth authorization denied: {server.oauth_error}"}
+
+    if not server.oauth_code:
         return False, {"error": "OAuth authorization timed out (5 minutes) without receiving a callback code."}
 
     return exchange_authorization_code(
         client_id=client_id,
         client_secret=client_secret,
-        code=OAuthCallbackHandler.code,
+        code=server.oauth_code,
         redirect_uri=redirect_uri,
-        token_uri=token_uri
+        token_uri=token_uri,
+        code_verifier=code_verifier,
     )
