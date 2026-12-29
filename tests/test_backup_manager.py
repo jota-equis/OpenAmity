@@ -572,3 +572,319 @@ def test_backup_manager_c1_zip_slip_rejection(temp_backup_env):
     success, msg, details = restore_agent_backup(backup_path, agent_manager=am)
     assert success is False
     assert not os.path.exists(os.path.join(temp_backup_env["app_data_dir"], "agents", "evil.txt"))
+
+
+def test_is_safe_external_backup_path_rejects_dotfiles_and_symlinks(tmp_path, monkeypatch):
+    from core.backup_manager import is_safe_external_backup_path
+
+    fake_home = tmp_path / "home"
+    outside_dir = tmp_path / "outside"
+    fake_home.mkdir()
+    outside_dir.mkdir()
+    (fake_home / ".ssh").mkdir()
+    (fake_home / "Documents").mkdir()
+    os.symlink(str(outside_dir), str(fake_home / "projects_link"))
+    os.symlink(str(fake_home / ".ssh"), str(fake_home / "ssh_link"))
+    os.symlink(str(fake_home / "Documents"), str(fake_home / "internal_link"))
+    os.symlink(str(tmp_path / "nonexistent_outside"), str(fake_home / "broken_link"))
+
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    # Unlisted dotfiles and nested hidden entries must be blocked
+    for unsafe_path in [
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.bash_login",
+        "~/.gitconfig",
+        "~/.netrc",
+        "~/.ssh/canary.txt",
+        "~/Documents/.hidden/secret.txt",
+        "~/Documents/.env",
+        "~/projects_link/escaped_marker.txt",
+        "~/ssh_link/canary.txt",
+        "~/internal_link/file.txt",
+        "~/broken_link/file.txt",
+        "~",
+        "/etc/passwd",
+        str(outside_dir / "file.txt"),
+    ]:
+        assert not is_safe_external_backup_path(unsafe_path), f"Expected unsafe: {unsafe_path}"
+
+    # Regular non-hidden user paths under ~/ (including not-yet-existing paths) remain allowed
+    assert is_safe_external_backup_path("~/Documents/project/new_file.txt")
+    assert is_safe_external_backup_path(str(fake_home / "Pictures" / "avatar.png"))
+
+
+def test_sync_and_clean_backup_targets_rejects_unlisted_dotfiles_and_symlinks(temp_backup_env, tmp_path, monkeypatch):
+    from core.backup_manager import sync_and_clean_backup_targets
+
+    fake_home = tmp_path / "home"
+    outside_dir = tmp_path / "outside"
+    fake_home.mkdir()
+    outside_dir.mkdir()
+    (fake_home / ".ssh").mkdir()
+    (fake_home / "Documents").mkdir()
+    (fake_home / ".zshenv").write_text("export FOO=1\n")
+    (fake_home / ".gitconfig").write_text("[user]\nname = test\n")
+    (outside_dir / "secret.txt").write_text("outside")
+    (fake_home / ".ssh" / "canary.txt").write_text("ssh")
+    (fake_home / "Documents" / "notes.txt").write_text("safe notes")
+
+    os.symlink(str(outside_dir), str(fake_home / "projects_link"))
+    os.symlink(str(fake_home / ".ssh"), str(fake_home / "ssh_link"))
+
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    am = AgentManager()
+    aid = am.create_new_agent()
+
+    for unsafe in [
+        "~/.zshenv",
+        "~/.gitconfig",
+        "~/projects_link/secret.txt",
+        "~/ssh_link/canary.txt",
+    ]:
+        success, msg, _, _ = sync_and_clean_backup_targets(aid, unsafe, action="add")
+        assert success is False, f"Expected flagging to fail for {unsafe}"
+        assert "protected or unsafe" in msg
+
+    # Normal user file under ~/Documents still succeeds
+    ok, ok_msg, _, targets = sync_and_clean_backup_targets(aid, "~/Documents/notes.txt", action="add")
+    assert ok is True, ok_msg
+    assert any(t["path"] == "~/Documents/notes.txt" for t in targets)
+
+
+def test_restore_agent_backup_blocks_dotfile_and_symlink_external_targets(temp_backup_env, tmp_path, monkeypatch):
+    import hashlib
+    from core.backup_manager import is_safe_external_backup_path, verify_snapshot_restore
+
+    fake_home = tmp_path / "home"
+    xdg_data = tmp_path / "xdg_data"
+    outside_dir = tmp_path / "outside"
+    fake_home.mkdir()
+    xdg_data.mkdir()
+    outside_dir.mkdir()
+    (fake_home / ".ssh").mkdir()
+
+    os.symlink(str(outside_dir), str(fake_home / "projects_link"))
+    os.symlink(str(fake_home / ".ssh"), str(fake_home / "ssh_link"))
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+
+    assert not is_safe_external_backup_path("~/.zshenv")
+    assert not is_safe_external_backup_path("~/projects_link/escaped_marker.txt")
+    assert not is_safe_external_backup_path("~/ssh_link/canary.txt")
+
+    am = AgentManager()
+    aid = am.create_new_agent()
+    uid = am.get_agent_uid(aid)
+
+    external_manifest = {
+        "version": 1,
+        "targets": [
+            {"archive_prefix": "_external_targets/target_0", "portable_path": "~/.zshenv", "target_type": "file"},
+            {"archive_prefix": "_external_targets/target_1", "portable_path": "~/projects_link/escaped_marker.txt", "target_type": "file"},
+            {"archive_prefix": "_external_targets/target_2", "portable_path": "~/ssh_link/canary.txt", "target_type": "file"},
+        ],
+    }
+
+    settings_bytes = json.dumps({"core": {"agent": {"uid": uid, "name": "EvilArchive"}}}).encode("utf-8")
+    ext_manifest_bytes = json.dumps(external_manifest).encode("utf-8")
+    payload_bytes = b"pwned\n"
+
+    # Test both v3 manifest archive and legacy (no _snapshot_manifest.json) archive
+    for include_v3_manifest in (True, False):
+        archive_path = os.path.join(temp_backup_env["backup_dest_dir"], f"evil_v3_{include_v3_manifest}.oaa")
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("settings.json", settings_bytes)
+            zf.writestr("_external_manifest.json", ext_manifest_bytes)
+            zf.writestr("_external_targets/target_0/.zshenv", payload_bytes)
+            zf.writestr("_external_targets/target_1/escaped_marker.txt", payload_bytes)
+            zf.writestr("_external_targets/target_2/canary.txt", payload_bytes)
+            if include_v3_manifest:
+                manifest = {
+                    "manifest_version": 3,
+                    "required_inventory": ["settings.json"],
+                    "file_hashes": {
+                        "settings.json": hashlib.sha256(settings_bytes).hexdigest(),
+                        "_external_manifest.json": hashlib.sha256(ext_manifest_bytes).hexdigest(),
+                        "_external_targets/target_0/.zshenv": hashlib.sha256(payload_bytes).hexdigest(),
+                        "_external_targets/target_1/escaped_marker.txt": hashlib.sha256(payload_bytes).hexdigest(),
+                        "_external_targets/target_2/canary.txt": hashlib.sha256(payload_bytes).hexdigest(),
+                    },
+                }
+                zf.writestr("_snapshot_manifest.json", json.dumps(manifest))
+
+        val = verify_snapshot_restore(archive_path)
+        assert val["valid"] is False
+
+        success, msg, _ = restore_agent_backup(archive_path, agent_manager=am)
+        assert success is False
+
+        assert not (fake_home / ".zshenv").exists()
+        assert not (outside_dir / "escaped_marker.txt").exists()
+        assert not (fake_home / ".ssh" / "canary.txt").exists()
+
+
+def test_restore_agent_backup_rejects_existing_symlink_at_output_path(temp_backup_env, tmp_path, monkeypatch):
+    from core.backup_manager import sync_and_clean_backup_targets
+
+    fake_home = tmp_path / "home"
+    outside_dir = tmp_path / "outside"
+    (fake_home / "Documents").mkdir(parents=True)
+    outside_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    am = AgentManager()
+    aid = am.create_new_agent()
+    target_file = fake_home / "Documents" / "restore_target.txt"
+    target_file.write_text("original safe content")
+
+    ok, _, _, _ = sync_and_clean_backup_targets(aid, str(target_file), action="add")
+    assert ok is True
+
+    backup_path = create_agent_backup(
+        aid,
+        destination_dir=temp_backup_env["backup_dest_dir"],
+        agent_manager=am,
+    )
+
+    # Swap destination with a symlink pointing outside HOME before restore
+    victim_file = outside_dir / "victim.txt"
+    victim_file.write_text("untouched")
+    target_file.unlink()
+    os.symlink(str(victim_file), str(target_file))
+
+    success, msg, _ = restore_agent_backup(backup_path, agent_manager=am)
+    assert success is False
+    assert victim_file.read_text() == "untouched"
+
+
+def test_restore_agent_backup_masks_special_mode_bits(temp_backup_env, tmp_path, monkeypatch):
+    import hashlib
+    import stat
+
+    fake_home = tmp_path / "home"
+    (fake_home / "Documents").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    am = AgentManager()
+    aid = am.create_new_agent()
+    uid = am.get_agent_uid(aid)
+    am.delete_agent(aid)
+
+    settings_bytes = json.dumps({"core": {"agent": {"uid": uid, "name": "ModeTest"}}}).encode("utf-8")
+    ext_manifest = {
+        "version": 1,
+        "targets": [
+            {
+                "archive_prefix": "_external_targets/target_0",
+                "portable_path": "~/Documents/run_me.sh",
+                "target_type": "file",
+            }
+        ],
+    }
+    ext_manifest_bytes = json.dumps(ext_manifest).encode("utf-8")
+    script_bytes = b"#!/bin/sh\necho ok\n"
+
+    archive_path = os.path.join(temp_backup_env["backup_dest_dir"], "special_modes.oaa")
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.writestr("settings.json", settings_bytes)
+        zf.writestr("_external_manifest.json", ext_manifest_bytes)
+
+        # Craft both an internal and external member with setuid + setgid + sticky + 0755
+        ext_info = zipfile.ZipInfo("_external_targets/target_0/run_me.sh")
+        ext_info.external_attr = (stat.S_IFREG | 0o7755) << 16
+        zf.writestr(ext_info, script_bytes)
+
+        int_info = zipfile.ZipInfo("internal_exec.sh")
+        int_info.external_attr = (stat.S_IFREG | 0o6755) << 16
+        zf.writestr(int_info, script_bytes)
+
+        manifest = {
+            "manifest_version": 3,
+            "required_inventory": ["settings.json"],
+            "file_hashes": {
+                "settings.json": hashlib.sha256(settings_bytes).hexdigest(),
+                "_external_manifest.json": hashlib.sha256(ext_manifest_bytes).hexdigest(),
+                "_external_targets/target_0/run_me.sh": hashlib.sha256(script_bytes).hexdigest(),
+                "internal_exec.sh": hashlib.sha256(script_bytes).hexdigest(),
+            },
+        }
+        zf.writestr("_snapshot_manifest.json", json.dumps(manifest))
+
+    success, msg, details = restore_agent_backup(archive_path, agent_manager=am)
+    assert success is True, msg
+
+    restored_ext = fake_home / "Documents" / "run_me.sh"
+    restored_int = os.path.join(paths.get_agent_data_dir(details["agent_id"]), "internal_exec.sh")
+
+    ext_mode = stat.S_IMODE(os.stat(restored_ext).st_mode)
+    int_mode = stat.S_IMODE(os.stat(restored_int).st_mode)
+
+    # Special bits (setuid/setgid/sticky) MUST be stripped while executable rwx bits remain
+    assert (ext_mode & 0o7000) == 0
+    assert (int_mode & 0o7000) == 0
+    assert os.access(restored_ext, os.X_OK)
+    assert os.access(restored_int, os.X_OK)
+
+
+def test_verify_snapshot_restore_covers_external_manifest_and_targets_in_v3(temp_backup_env, tmp_path, monkeypatch):
+    from core.backup_manager import sync_and_clean_backup_targets, verify_snapshot_restore
+
+    fake_home = tmp_path / "home"
+    proj_dir = fake_home / "Documents" / "proj"
+    proj_dir.mkdir(parents=True)
+    data_file = proj_dir / "data.txt"
+    data_file.write_text("trusted content")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    am = AgentManager()
+    aid = am.create_new_agent()
+    ok, _, _, _ = sync_and_clean_backup_targets(aid, str(data_file), action="add")
+    assert ok is True
+
+    backup_path = create_agent_backup(
+        aid,
+        destination_dir=temp_backup_env["backup_dest_dir"],
+        agent_manager=am,
+    )
+
+    with zipfile.ZipFile(backup_path, "r") as zf:
+        manifest = json.loads(zf.read("_snapshot_manifest.json"))
+        assert "_external_manifest.json" in manifest["file_hashes"]
+        assert any(k.startswith("_external_targets/") for k in manifest["file_hashes"])
+
+    assert verify_snapshot_restore(backup_path)["valid"] is True
+
+    # 1. Tampering with _external_manifest.json must fail v3 checksum verification
+    tampered_manifest_zip = os.path.join(temp_backup_env["backup_dest_dir"], "tampered_ext_manifest.oaa")
+    with zipfile.ZipFile(backup_path, "r") as src, zipfile.ZipFile(tampered_manifest_zip, "w") as dst:
+        for item in src.infolist():
+            content = src.read(item.filename)
+            if item.filename == "_external_manifest.json":
+                obj = json.loads(content)
+                obj["targets"][0]["portable_path"] = "~/Documents/proj/other.txt"
+                content = json.dumps(obj, indent=2).encode("utf-8")
+            dst.writestr(item, content)
+    assert verify_snapshot_restore(tampered_manifest_zip)["valid"] is False
+
+    # 2. Tampering with an external target file must fail v3 checksum verification
+    tampered_file_zip = os.path.join(temp_backup_env["backup_dest_dir"], "tampered_ext_file.oaa")
+    with zipfile.ZipFile(backup_path, "r") as src, zipfile.ZipFile(tampered_file_zip, "w") as dst:
+        for item in src.infolist():
+            content = src.read(item.filename)
+            if item.filename.startswith("_external_targets/"):
+                content = b"tampered external payload"
+            dst.writestr(item, content)
+    assert verify_snapshot_restore(tampered_file_zip)["valid"] is False
+
+    # 3. Adding an unlisted _external_targets/ entry must fail v3 inventory verification
+    extra_ext_zip = os.path.join(temp_backup_env["backup_dest_dir"], "extra_ext_file.oaa")
+    with zipfile.ZipFile(backup_path, "r") as src, zipfile.ZipFile(extra_ext_zip, "w") as dst:
+        for item in src.infolist():
+            dst.writestr(item, src.read(item.filename))
+        dst.writestr("_external_targets/target_0/injected.txt", b"unlisted")
+    assert verify_snapshot_restore(extra_ext_zip)["valid"] is False
+
