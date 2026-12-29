@@ -1,4 +1,5 @@
 import os
+import secrets
 import subprocess
 import time
 import requests
@@ -168,6 +169,7 @@ class WhatsAppDaemon:
         self.status_callback = None
         self._is_downloading_chrome = False
         self._stopping = False
+        self._bridge_token = None
 
         if port is not None:
             self.port = port
@@ -179,6 +181,20 @@ class WhatsAppDaemon:
     @classmethod
     def get_instance(cls, agent_id: str = None):
         return cls._instances.get(agent_id or "default")
+
+    def get_auth_headers(self) -> dict:
+        """Returns Authorization header for the running bridge process (in-memory only)."""
+        if not self._bridge_token:
+            return {}
+        return {"Authorization": f"Bearer {self._bridge_token}"}
+
+    @classmethod
+    def get_auth_headers_for_agent(cls, agent_id: str = None) -> dict:
+        """Returns Authorization header for the specified agent's in-memory daemon instance."""
+        inst = cls.get_instance(agent_id)
+        if inst is not None:
+            return inst.get_auth_headers()
+        return {}
 
     @classmethod
     def get_port_for_agent(cls, agent_id: str = None) -> int:
@@ -646,12 +662,14 @@ class WhatsAppDaemon:
 
         self._kill_orphaned_daemon()
         self._save_port_file(self.port)
+        self._bridge_token = secrets.token_urlsafe(32)
 
         logging.info(f"Starting WhatsApp Node bridge on port {self.port}...")
         env = os.environ.copy()
         env["PORT"] = str(self.port)
         env["WHATSAPP_PORT"] = str(self.port)
         env["WHATSAPP_DATA_DIR"] = self.data_dir
+        env["WHATSAPP_BRIDGE_TOKEN"] = self._bridge_token
         try:
             agent_name = SettingsManager(agent_id=self.agent_id).get("core.agent.name", "")
             if isinstance(agent_name, str) and agent_name.strip():
@@ -725,7 +743,11 @@ class WhatsAppDaemon:
         # Wait for server to be ready
         for _ in range(30):
             try:
-                res = requests.get(f"{self.base_url}/status", timeout=2)
+                res = requests.get(
+                    f"{self.base_url}/status",
+                    headers=self.get_auth_headers(),
+                    timeout=2,
+                )
                 if res.status_code == 200:
                     break
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
@@ -818,13 +840,19 @@ class WhatsAppDaemon:
                         except psutil.NoSuchProcess:
                             pass
 
-                        # Try graceful shutdown
-                        try:
-                            requests.post(
-                                f"{self.base_url}/shutdown", timeout=2)
-                            process.wait(timeout=3)
-                        except Exception:
-                            pass
+                        # Try graceful shutdown (falls back to SIGTERM/SIGKILL if older orphan holds a different token)
+                        headers = self.get_auth_headers()
+                        if headers:
+                            try:
+                                res = requests.post(
+                                    f"{self.base_url}/shutdown",
+                                    headers=headers,
+                                    timeout=2,
+                                )
+                                if res.status_code == 200:
+                                    process.wait(timeout=3)
+                            except Exception:
+                                pass
 
                         if process.is_running():
                             try:
@@ -896,7 +924,11 @@ class WhatsAppDaemon:
         if self.node_process:
             logging.info("Sending shutdown signal to WhatsApp node daemon...")
             try:
-                res = requests.post(f"{self.base_url}/shutdown", timeout=2)
+                res = requests.post(
+                    f"{self.base_url}/shutdown",
+                    headers=self.get_auth_headers(),
+                    timeout=2,
+                )
                 if res.status_code == 200:
                     self.node_process.wait(timeout=5)
             except Exception as e:
@@ -929,6 +961,7 @@ class WhatsAppDaemon:
                 pass
 
             self.node_process = None
+            self._bridge_token = None
 
             if os.path.exists(self.lock_file):
                 try:

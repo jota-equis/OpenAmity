@@ -1,12 +1,36 @@
 const express = require('express');
+const crypto = require('crypto');
 const puppeteer = require('puppeteer');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 
+const bridgeToken = (process.env.WHATSAPP_BRIDGE_TOKEN || '').trim();
+if (!bridgeToken) {
+    console.error('FATAL: WHATSAPP_BRIDGE_TOKEN environment variable must be set and non-empty.');
+    process.exit(1);
+}
+const expectedTokenBuffer = Buffer.from(bridgeToken, 'utf8');
+
 const app = express();
 const port = parseInt(process.env.WHATSAPP_PORT || process.env.PORT, 10) || 3000;
+
+app.use((req, res, next) => {
+    const authHeader = req.get('authorization');
+    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+    const providedToken = authHeader.slice('Bearer '.length);
+    const providedBuffer = Buffer.from(providedToken, 'utf8');
+    if (
+        providedBuffer.length !== expectedTokenBuffer.length ||
+        !crypto.timingSafeEqual(providedBuffer, expectedTokenBuffer)
+    ) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+    return next();
+});
 
 app.use(express.json({ limit: '50mb' }));
 
@@ -2111,17 +2135,6 @@ app.get('/status', (req, res) => {
     });
 });
 
-app.post('/eval', async (req, res) => {
-    if (!page) return res.status(503).json({ error: 'Browser not initialized' });
-    try {
-        const code = req.body.code;
-        const result = await page.evaluate(code);
-        res.json({ result });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
-});
-
 app.post('/update_engine', async (req, res) => {
     try {
         const success = await injectWaJs();
@@ -2847,8 +2860,8 @@ app.get('/media/:msgId', async (req, res) => {
     }
 });
 
-const server = app.listen(port, () => {
-    console.log(`WhatsApp WA-JS Bridge running on port ${port}`);
+const server = app.listen(port, '127.0.0.1', () => {
+    console.log(`WhatsApp WA-JS Bridge running on 127.0.0.1:${port}`);
 });
 
 process.on('SIGTERM', () => {

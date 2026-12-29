@@ -1105,3 +1105,60 @@ def test_whatsapp_on_message_revoked_forwarding(mock_whatsapp_tool):
     ]
 
 
+def test_whatsapp_tool_propagates_bearer_auth_headers(mock_whatsapp_tool):
+    tool, _ = mock_whatsapp_tool
+    expected_headers = {"Authorization": "Bearer super-secret-bridge-token"}
+    tool.daemon.get_auth_headers.return_value = expected_headers
+
+    mock_status_resp = MagicMock()
+    mock_status_resp.status_code = 200
+    mock_status_resp.json.return_value = {"ready": True}
+
+    mock_unread_resp = MagicMock()
+    mock_unread_resp.status_code = 200
+    mock_unread_resp.json.return_value = {"unread": []}
+
+    mock_post_resp = MagicMock()
+    mock_post_resp.status_code = 200
+    mock_post_resp.json.return_value = {"success": True, "visibleCount": 2}
+
+    def fake_get(url, *args, **kwargs):
+        assert kwargs.get("headers") == expected_headers, f"Missing bearer header on GET {url}"
+        if url.endswith("/status"):
+            return mock_status_resp
+        return mock_unread_resp
+
+    def fake_post(url, *args, **kwargs):
+        assert kwargs.get("headers") == expected_headers, f"Missing bearer header on POST {url}"
+        return mock_post_resp
+
+    with patch("requests.get", side_effect=fake_get) as mock_get, \
+         patch("requests.post", side_effect=fake_post) as mock_post:
+        assert tool.get_auth_status() == {"ready": True}
+        assert tool.get_visible_unread_count(chat_ids=["123@c.us"]) == 2
+        assert tool.execute("unread") == "No unread messages."
+        assert "successfully" in tool.execute("send", target="123@c.us", message="hi")
+        assert "marked as read" in tool.execute("mark_read", chatId="123@c.us")
+        assert "Reacted" in tool.execute("react", msgId="msg1", reaction="👍")
+
+        assert mock_get.call_count >= 5
+        assert mock_post.call_count >= 4
+
+
+def test_whatsapp_tool_handles_401_unauthorized_fail_closed(mock_whatsapp_tool):
+    tool, _ = mock_whatsapp_tool
+    tool.daemon.get_auth_headers.return_value = {}
+
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.json.return_value = {"error": "Unauthorized"}
+
+    with patch("requests.get", return_value=mock_401), \
+         patch("requests.post", return_value=mock_401):
+        assert tool.get_auth_status() == {"ready": False, "qr": None}
+        assert tool.get_visible_unread_count(chat_ids=["123@c.us"]) == 0
+        res = tool.execute("unread")
+        assert "not ready" in res.lower()
+
+
+
