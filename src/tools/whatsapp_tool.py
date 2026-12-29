@@ -58,6 +58,32 @@ class WhatsAppSkill(Tool):
         if hasattr(self, 'message_revoked_callback') and self.message_revoked_callback:
             self.message_revoked_callback(**kwargs)
 
+    def _get_auth_headers(self) -> Dict[str, str]:
+        """Returns the per-process Authorization header from the agent's WhatsAppDaemon."""
+        if hasattr(self, "daemon") and self.daemon is not None:
+            getter = getattr(self.daemon, "get_auth_headers", None)
+            if callable(getter):
+                headers = getter()
+                if isinstance(headers, dict):
+                    return headers
+        return {}
+
+    def _bridge_get(self, url: str, **kwargs):
+        headers = self._get_auth_headers()
+        if headers:
+            merged = dict(kwargs.get("headers") or {})
+            merged.update(headers)
+            kwargs["headers"] = merged
+        return requests.get(url, **kwargs)
+
+    def _bridge_post(self, url: str, **kwargs):
+        headers = self._get_auth_headers()
+        if headers:
+            merged = dict(kwargs.get("headers") or {})
+            merged.update(headers)
+            kwargs["headers"] = merged
+        return requests.post(url, **kwargs)
+
     def get_visible_unread_count(self, chat_ids=None, msg_ids=None, stanza_ids=None, has_untracked: bool = False) -> int:
         """Returns the count of visible unread user messages matching the pending pulse batch (fail-closed to 0)."""
         if getattr(self.daemon, "is_downloading_chrome", False) is True:
@@ -68,7 +94,7 @@ class WhatsAppSkill(Tool):
         clean_stanza_ids = [str(s).strip() for s in (stanza_ids or []) if str(s or "").strip()]
 
         try:
-            res = requests.post(
+            res = self._bridge_post(
                 f"{self.base_url}/unread/visible_count",
                 json={
                     "chatIds": clean_chat_ids,
@@ -86,7 +112,10 @@ class WhatsAppSkill(Tool):
                 return 0
 
             if res.status_code == 404:
-                unread_res = requests.get(f"{self.base_url}/unread", timeout=10)
+                unread_res = self._bridge_get(
+                    f"{self.base_url}/unread",
+                    timeout=10,
+                )
                 if unread_res.status_code != 200:
                     return 0
                 unread_data = unread_res.json()
@@ -269,7 +298,10 @@ class WhatsAppSkill(Tool):
 
     def get_auth_status(self) -> Dict[str, Any]:
         try:
-            res = requests.get(f"{self.base_url}/status", timeout=10)
+            res = self._bridge_get(
+                f"{self.base_url}/status",
+                timeout=10,
+            )
             if res.status_code == 200:
                 return res.json()
         except requests.exceptions.RequestException:
@@ -424,7 +456,10 @@ class WhatsAppSkill(Tool):
                 return f"Failed to reset connection: {e}"
 
         try:
-            status = requests.get(f"{self.base_url}/status", timeout=10).json()
+            status = self._bridge_get(
+                f"{self.base_url}/status",
+                timeout=10,
+            ).json()
             if not status.get("ready"):
                 return "WhatsApp client is still initializing or not ready. If it is stuck, use WhatsApp_reset_connection to fix it."
         except requests.exceptions.RequestException:
@@ -434,7 +469,10 @@ class WhatsAppSkill(Tool):
 
         if command == "unread":
             try:
-                res = requests.get(f"{self.base_url}/unread", timeout=15)
+                res = self._bridge_get(
+                    f"{self.base_url}/unread",
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"
@@ -481,7 +519,10 @@ class WhatsAppSkill(Tool):
                 n = min(int(n), 5)
 
             try:
-                res = requests.get(f"{self.base_url}/recent?n={n}", timeout=15)
+                res = self._bridge_get(
+                    f"{self.base_url}/recent?n={n}",
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"
@@ -535,8 +576,10 @@ class WhatsAppSkill(Tool):
 
                 import urllib.parse
                 safe_target = urllib.parse.quote(target)
-                res = requests.get(
-                    f"{self.base_url}/recent?n={n}&target={safe_target}", timeout=15)
+                res = self._bridge_get(
+                    f"{self.base_url}/recent?n={n}&target={safe_target}",
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"
@@ -615,11 +658,18 @@ class WhatsAppSkill(Tool):
                         if reply_to:
                             data_payload["reply_to"] = reply_to
 
-                        res = requests.post(
-                            f"{self.base_url}/send", data=data_payload, files=files, timeout=60)
+                        res = self._bridge_post(
+                            f"{self.base_url}/send",
+                            data=data_payload,
+                            files=files,
+                            timeout=60,
+                        )
                 else:
-                    res = requests.post(
-                        f"{self.base_url}/send", json=payload, timeout=15)
+                    res = self._bridge_post(
+                        f"{self.base_url}/send",
+                        json=payload,
+                        timeout=15,
+                    )
 
                 data = res.json()
                 if "error" in data:
@@ -679,8 +729,12 @@ class WhatsAppSkill(Tool):
                             if reply_to:
                                 data['reply_to'] = reply_to
 
-                            res = requests.post(
-                                f"{self.base_url}/send", data=data, files=files, timeout=30)
+                            res = self._bridge_post(
+                                f"{self.base_url}/send",
+                                data=data,
+                                files=files,
+                                timeout=30,
+                            )
                             res_data = res.json()
 
                         if "error" in res_data:
@@ -755,7 +809,11 @@ class WhatsAppSkill(Tool):
                 if reply_to:
                     payload["reply_to"] = reply_to
 
-                res = requests.post(f"{self.base_url}/send_location", json=payload, timeout=15)
+                res = self._bridge_post(
+                    f"{self.base_url}/send_location",
+                    json=payload,
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"
@@ -833,7 +891,11 @@ class WhatsAppSkill(Tool):
                 if reply_to:
                     payload["reply_to"] = reply_to
 
-                res = requests.post(f"{self.base_url}/send_contact", json=payload, timeout=15)
+                res = self._bridge_post(
+                    f"{self.base_url}/send_contact",
+                    json=payload,
+                    timeout=15,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"
@@ -900,7 +962,7 @@ class WhatsAppSkill(Tool):
                 return "Usage: vote_poll <msgId> <options>"
 
             try:
-                res = requests.post(
+                res = self._bridge_post(
                     f"{self.base_url}/vote_poll",
                     json={"msgId": msg_id, "options": normalized_options},
                     timeout=15,
@@ -945,8 +1007,11 @@ class WhatsAppSkill(Tool):
                 return "Usage: react <msgId> <reaction>"
 
             try:
-                res = requests.post(
-                    f"{self.base_url}/react", json={"msgId": msg_id, "reaction": reaction}, timeout=10)
+                res = self._bridge_post(
+                    f"{self.base_url}/react",
+                    json={"msgId": msg_id, "reaction": reaction},
+                    timeout=10,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"
@@ -959,8 +1024,11 @@ class WhatsAppSkill(Tool):
             if not chat_id:
                 return "Usage: mark_read <chatId>"
             try:
-                res = requests.post(
-                    f"{self.base_url}/mark_read", json={"chatId": chat_id}, timeout=10)
+                res = self._bridge_post(
+                    f"{self.base_url}/mark_read",
+                    json={"chatId": chat_id},
+                    timeout=10,
+                )
                 data = res.json()
                 if "error" in data:
                     return f"Error: {data['error']}"

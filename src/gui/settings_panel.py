@@ -1069,7 +1069,8 @@ class SettingsPanelWidget(QWidget):
                     return
 
                 port = WhatsAppDaemon.get_port_for_agent(agent_id)
-                res = requests.get(f"http://localhost:{port}/status", timeout=1)
+                headers = daemon.get_auth_headers() if daemon else WhatsAppDaemon.get_auth_headers_for_agent(agent_id)
+                res = requests.get(f"http://localhost:{port}/status", headers=headers, timeout=1)
                 if res.status_code == 200:
                     data = res.json()
                     if data.get("ready"):

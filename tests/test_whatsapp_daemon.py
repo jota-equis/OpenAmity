@@ -452,3 +452,135 @@ def test_whatsapp_daemon_parse_message_and_revoke_lines():
     }
 
 
+def test_whatsapp_daemon_generates_per_process_bridge_token_and_attaches_headers(temp_agent_environment):
+    with patch.object(WhatsAppDaemon, "_is_port_in_use", return_value=False):
+        daemon1 = WhatsAppDaemon(agent_id="agent-auth-1")
+        daemon2 = WhatsAppDaemon(agent_id="agent-auth-2")
+
+    assert daemon1.get_auth_headers() == {}
+    assert WhatsAppDaemon.get_auth_headers_for_agent("agent-auth-1") == {}
+
+    mock_proc1 = MagicMock()
+    mock_proc1.pid = 22221
+    mock_proc1.poll.return_value = 0
+    mock_proc2 = MagicMock()
+    mock_proc2.pid = 22222
+    mock_proc2.poll.return_value = 0
+
+    with patch("subprocess.Popen", side_effect=[mock_proc1, mock_proc2]) as mock_popen, \
+         patch.object(daemon1, "_kill_orphaned_daemon"), \
+         patch.object(daemon2, "_kill_orphaned_daemon"), \
+         patch("threading.Thread"), \
+         patch("requests.get") as mock_get, \
+         patch("requests.post") as mock_post:
+
+        mock_get.return_value.status_code = 200
+        mock_post.return_value.status_code = 200
+
+        daemon1._do_start(force_update=False)
+        daemon2._do_start(force_update=False)
+
+        assert mock_popen.call_count == 2
+        token1 = mock_popen.call_args_list[0][1]["env"].get("WHATSAPP_BRIDGE_TOKEN")
+        token2 = mock_popen.call_args_list[1][1]["env"].get("WHATSAPP_BRIDGE_TOKEN")
+
+        assert isinstance(token1, str) and len(token1) >= 32
+        assert isinstance(token2, str) and len(token2) >= 32
+        assert token1 != token2
+
+        # In-memory lookup returns each agent's own bearer header
+        assert daemon1.get_auth_headers() == {"Authorization": f"Bearer {token1}"}
+        assert daemon2.get_auth_headers() == {"Authorization": f"Bearer {token2}"}
+        assert WhatsAppDaemon.get_auth_headers_for_agent("agent-auth-1") == {"Authorization": f"Bearer {token1}"}
+        assert WhatsAppDaemon.get_auth_headers_for_agent("agent-auth-2") == {"Authorization": f"Bearer {token2}"}
+
+        # /status readiness polls included each agent's bearer token
+        assert mock_get.call_count == 2
+        assert mock_get.call_args_list[0][1]["headers"] == {"Authorization": f"Bearer {token1}"}
+        assert mock_get.call_args_list[1][1]["headers"] == {"Authorization": f"Bearer {token2}"}
+
+        # Token must not be persisted to any file in bridge_dir or data_dir
+        for d in (daemon1.bridge_dir, daemon1.data_dir, daemon2.bridge_dir, daemon2.data_dir):
+            for root, _, files in os.walk(d):
+                for fname in files:
+                    fpath = os.path.join(root, fname)
+                    with open(fpath, "rb") as f:
+                        content = f.read()
+                    assert token1.encode() not in content, f"Token leaked into {fpath}"
+                    assert token2.encode() not in content, f"Token leaked into {fpath}"
+
+        # stop() sends bearer header on /shutdown and clears in-memory token
+        daemon1.stop()
+        mock_post.assert_called_once_with(
+            f"{daemon1.base_url}/shutdown",
+            headers={"Authorization": f"Bearer {token1}"},
+            timeout=2,
+        )
+        assert daemon1.get_auth_headers() == {}
+
+
+def test_whatsapp_daemon_kill_orphaned_falls_back_to_sigterm_on_401(temp_agent_environment):
+    with patch.object(WhatsAppDaemon, "_is_port_in_use", return_value=False):
+        daemon = WhatsAppDaemon(agent_id="agent-orphan-401")
+
+    os.makedirs(daemon.bridge_dir, exist_ok=True)
+    with open(daemon.lock_file, "w") as f:
+        f.write("99999")
+    daemon._bridge_token = "current-process-token"
+
+    mock_ps_proc = MagicMock()
+    mock_ps_proc.name.return_value = "node"
+    mock_ps_proc.children.return_value = []
+    # Process stays alive after 401 /shutdown, then exits after terminate()
+    mock_ps_proc.is_running.side_effect = [True, False]
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 401
+
+    with patch("psutil.pid_exists", return_value=True), \
+         patch("psutil.Process", return_value=mock_ps_proc), \
+         patch("psutil.process_iter", return_value=[]), \
+         patch("requests.post", return_value=mock_resp) as mock_post:
+        daemon._kill_orphaned_daemon()
+
+    mock_post.assert_called_once_with(
+        f"{daemon.base_url}/shutdown",
+        headers={"Authorization": "Bearer current-process-token"},
+        timeout=2,
+    )
+    mock_ps_proc.terminate.assert_called_once()
+    mock_ps_proc.kill.assert_not_called()
+    assert not os.path.exists(daemon.lock_file)
+
+
+def test_whatsapp_server_js_security_hardening_and_fail_closed():
+    """Verify server.js removes /eval, binds to 127.0.0.1, uses timingSafeEqual, and fails closed without token."""
+    import subprocess
+
+    server_js_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "src", "tools", "whatsapp_node", "server.js")
+    )
+    with open(server_js_path, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    assert "app.post('/eval'" not in src
+    assert 'app.post("/eval"' not in src
+    assert "crypto.timingSafeEqual" in src
+    assert "app.listen(port, '127.0.0.1'" in src
+    assert "WHATSAPP_BRIDGE_TOKEN" in src
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        # Running server.js without WHATSAPP_BRIDGE_TOKEN must exit non-zero (fail closed)
+        clean_env = {k: v for k, v in os.environ.items() if k != "WHATSAPP_BRIDGE_TOKEN"}
+        proc = subprocess.run(
+            [node_bin, server_js_path],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode != 0
+
+
+
