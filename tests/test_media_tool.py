@@ -264,6 +264,8 @@ def test_media_generate_openrouter_fallback_to_primary_key(media_tool_fixture):
 
 
 def test_media_generate_openrouter_success_url(media_tool_fixture):
+    from core.url_security import SafeFetchResult
+
     tool, stored_env, stored_settings, agent_dir = media_tool_fixture
     stored_settings["core.media.image-provider"] = "openrouter"
     stored_env["OPENROUTER_IMAGE_API_KEY"] = "openrouter-img-key"
@@ -276,21 +278,25 @@ def test_media_generate_openrouter_success_url(media_tool_fixture):
     mock_api_resp.__enter__.return_value = mock_api_resp
     mock_api_resp.__exit__.return_value = None
 
-    mock_img_resp = MagicMock()
-    mock_img_resp.read.return_value = sample_bytes
-    mock_img_resp.__enter__.return_value = mock_img_resp
-    mock_img_resp.__exit__.return_value = None
-
     def mock_urlopen(req, timeout=60):
         url = req.full_url if hasattr(req, "full_url") else str(req)
         if "openrouter.ai" in url:
             return mock_api_resp
-        elif "images.example.com" in url:
-            return mock_img_resp
         raise ValueError(f"Unexpected URL: {url}")
 
-    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+    fake_fetch = SafeFetchResult(
+        url="https://images.example.com/render.jpg",
+        content=sample_bytes,
+        content_type="image/jpeg",
+        status_code=200,
+        headers={"Content-Type": "image/jpeg"},
+    )
+
+    with patch("urllib.request.urlopen", side_effect=mock_urlopen), \
+         patch("tools.media_tool.safe_fetch_url", return_value=fake_fetch) as mock_safe_fetch:
         res = tool.execute("generate", prompt="A sunset on Mars")
+        mock_safe_fetch.assert_called_once()
+        assert mock_safe_fetch.call_args.args[0] == "https://images.example.com/render.jpg"
         assert "Successfully generated and saved image to" in res["result"]
         assert len(res["media"]) == 1
         assert os.path.exists(res["media"][0])

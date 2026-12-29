@@ -6,6 +6,7 @@ from typing import List, Dict, Any
 from core.cerebrum import Tool
 from config.paths import get_agent_data_dir, get_generated_media_dir
 from core.cache_manager import CacheManager
+from core.url_security import safe_fetch_url
 from google import genai
 from google.genai import types
 from google.genai.types import Modality
@@ -220,9 +221,14 @@ class MediaSkill(Tool):
                         if "b64_json" in first and first["b64_json"]:
                             image_bytes = base64.b64decode(first["b64_json"])
                         elif "url" in first and first["url"]:
-                            img_req = urllib.request.Request(first["url"], headers={"User-Agent": "OpenAmity"})
-                            with urllib.request.urlopen(img_req, timeout=30) as img_resp:
-                                image_bytes = img_resp.read()
+                            fetched = safe_fetch_url(
+                                first["url"],
+                                headers={"User-Agent": "OpenAmity"},
+                                timeout=30,
+                                max_redirects=5,
+                                max_bytes=20 * 1024 * 1024,
+                            )
+                            image_bytes = fetched.content
 
                         if not image_bytes:
                             return {"result": "Error: OpenRouter returned no image data (neither b64_json nor url)."}

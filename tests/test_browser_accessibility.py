@@ -10,7 +10,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.slow]
 @pytest.fixture
 def browser_mgr():
     agent_id = f"test_aria_{os.getpid()}"
-    mgr = BrowserManager()
+    mgr = BrowserManager(allow_file_urls=True)
     mgr.agent_id = agent_id
     yield mgr
     mgr.shutdown()

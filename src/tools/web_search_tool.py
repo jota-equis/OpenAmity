@@ -2,10 +2,12 @@ import os
 import requests
 import logging
 from typing import List, Dict, Any
+from urllib.parse import urlparse
 from core.cerebrum import Tool
 from config import paths
 from core.cache_manager import CacheManager
 from core.logger_config import agent_id_var, set_active_websearch_agent_id
+from core.url_security import URLSecurityError, safe_fetch_url, validate_public_url
 try:
     from ddgs import DDGS
     from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
@@ -156,12 +158,17 @@ class WebSearchSkill(Tool):
                 return "Error: Missing URL."
 
             try:
+                validate_public_url(url)
                 headers = {'User-Agent': 'Open Amity Web Search Tool'}
                 # Use Jina Reader API
                 jina_url = f"https://r.jina.ai/{url}"
                 response = requests.get(jina_url, headers=headers, timeout=15)
                 response.raise_for_status()
                 return response.text
+            except URLSecurityError as e:
+                logger.warning(
+                    f"WebSearch (view_page) blocked unsafe URL {url}: {e}")
+                return f"Failed to fetch page {url}: {e}"
             except requests.exceptions.RequestException as e:
                 logger.warning(
                     f"WebSearch (view_page) failed to fetch {url}: {e}")
@@ -178,34 +185,39 @@ class WebSearchSkill(Tool):
 
             try:
                 headers = {'User-Agent': 'Open Amity Web Search Tool'}
-                response = requests.get(
-                    url, headers=headers, stream=True, timeout=15)
-                response.raise_for_status()
+                fetched = safe_fetch_url(
+                    url,
+                    headers=headers,
+                    timeout=15,
+                    max_redirects=5,
+                    max_bytes=10 * 1024 * 1024,
+                    allowed_content_type_prefixes=("image/",),
+                )
 
                 # Determine a filename. Use a hash or the last part of the URL.
                 import hashlib
                 import time
                 # Create a unique but readable filename
                 hash_str = hashlib.md5(
-                    f"{url}{time.time()}".encode('utf-8')).hexdigest()[:8]
-                filename = url.split('/')[-1]
-                if not filename or '?' in filename:
+                    f"{fetched.url}{time.time()}".encode('utf-8')).hexdigest()[:8]
+                filename = os.path.basename(urlparse(fetched.url).path)
+                if not filename:
                     filename = "image.jpg"
-                else:
-                    # Clean filename if it has query params
-                    filename = filename.split('?')[0]
 
                 safe_filename = f"{hash_str}_{filename}"
                 filepath = os.path.join(self.cache_dir, safe_filename)
 
                 with open(filepath, 'wb') as f:
-                    for chunk in response.iter_content(chunk_size=8192):
-                        f.write(chunk)
+                    f.write(fetched.content)
 
                 return {
                     "result": f"Image downloaded successfully from {url}.",
                     "media": [filepath]
                 }
+            except URLSecurityError as e:
+                logger.warning(
+                    f"WebSearch (download_image) blocked unsafe URL {url}: {e}")
+                return f"Failed to download image {url}: {e}"
             except requests.exceptions.RequestException as e:
                 logger.warning(
                     f"WebSearch (download_image) failed to download {url}: {e}")

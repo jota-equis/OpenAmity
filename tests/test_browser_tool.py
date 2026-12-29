@@ -118,6 +118,7 @@ def test_browser_manager_lifecycle_lazy_and_shutdown():
 def test_browser_navigation_interaction_and_content():
     orch = DummyOrchestrator(agent_id=f"test_nav_{os.getpid()}")
     tool = BrowserSkill(orchestrator=orch)
+    tool.manager.allow_file_urls = True
 
     html_content = """
     <!DOCTYPE html>
@@ -201,6 +202,7 @@ def test_browser_navigation_interaction_and_content():
 def test_browser_screenshot_downscale_and_som():
     orch = DummyOrchestrator(agent_id=f"test_shot_{os.getpid()}")
     tool = BrowserSkill(orchestrator=orch)
+    tool.manager.allow_file_urls = True
 
     html_content = """
     <!DOCTYPE html>
@@ -245,6 +247,7 @@ def test_browser_screenshot_downscale_and_som():
 def test_browser_upload():
     orch = DummyOrchestrator(agent_id=f"test_upload_{os.getpid()}")
     tool = BrowserSkill(orchestrator=orch)
+    tool.manager.allow_file_urls = True
 
     html_content = """
     <!DOCTYPE html>
@@ -306,6 +309,7 @@ def test_browser_upload():
 def test_browser_popup_and_tab_fallback():
     orch = DummyOrchestrator(agent_id=f"test_popup_{os.getpid()}")
     tool = BrowserSkill(orchestrator=orch)
+    tool.manager.allow_file_urls = True
 
     popup_html = """
     <!DOCTYPE html>
