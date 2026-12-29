@@ -1,5 +1,6 @@
 import os
 import base64
+import html
 import time
 import logging
 import urllib.parse
@@ -96,14 +97,21 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
+        if parsed.path != "/callback":
+            self.send_response(404)
+            self.end_headers()
+            return
 
-        if "code" in params:
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+        if params.get("code") and params["code"][0]:
             OAuthCallbackHandler.code = params["code"][0]
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            html = """
+            html_body = """
             <!DOCTYPE html>
             <html>
             <head><title>Open Amity - Authorization Successful</title></head>
@@ -113,24 +121,27 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
             </body>
             </html>
             """
-            self.wfile.write(html.encode("utf-8"))
+            self.wfile.write(html_body.encode("utf-8"))
         elif "error" in params:
-            OAuthCallbackHandler.error = params["error"][0]
+            err = params["error"][0]
+            OAuthCallbackHandler.error = err
+            escaped_err = html.escape(err, quote=True)
             self.send_response(400)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            err = params['error'][0]
-            html = f"""
+            html_body = f"""
             <!DOCTYPE html>
             <html>
             <head><title>Open Amity - Authorization Failed</title></head>
             <body style="font-family: sans-serif; text-align: center; padding: 50px; background: #1e1e1e; color: #fff;">
                 <h2 style="color: #F44336;">Authentication Failed</h2>
-                <p>Error: {err}</p>
+                <p>Error: {escaped_err}</p>
             </body>
             </html>
             """
-            self.wfile.write(html.encode("utf-8"))
+            self.wfile.write(html_body.encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()
